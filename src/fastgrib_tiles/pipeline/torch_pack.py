@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -206,20 +207,86 @@ def resize_rgba(image_data: np.ndarray, target_zoom: int, tile_size: int = tiles
     return np.asarray(resized)
 
 
+@dataclass(frozen=True)
+class WebPSettings:
+    lossless: bool = False
+    quality: int = 70
+    method: int = 0
+
+
+@dataclass
+class TileBatch:
+    """In-flight tile writes for one zoom. Holds a reference to the source RGBA
+    so the underlying buffer stays alive until all workers finish."""
+
+    rgba: np.ndarray
+    futures: list[Future[None]]
+
+    @property
+    def tile_count(self) -> int:
+        return len(self.futures)
+
+    def finish(self) -> int:
+        for future in self.futures:
+            future.result()
+        return len(self.futures)
+
+
+def _encode_tile(
+    rgba: np.ndarray,
+    zoom: int,
+    x_tile: int,
+    y_tile: int,
+    output_dir: Path,
+    settings: WebPSettings,
+    tile_size: int,
+) -> None:
+    tile = rgba[
+        y_tile * tile_size : (y_tile + 1) * tile_size,
+        x_tile * tile_size : (x_tile + 1) * tile_size,
+    ]
+    if not tile.flags["C_CONTIGUOUS"]:
+        tile = np.ascontiguousarray(tile)
+    image = Image.fromarray(tile, mode="RGBA")
+    image.save(
+        output_dir / str(zoom) / str(x_tile) / f"{y_tile}.webp",
+        format="WEBP",
+        lossless=settings.lossless,
+        quality=settings.quality,
+        method=settings.method,
+    )
+
+
 def submit_all_zoom_tiles(
-    tile_executor: ProcessPoolExecutor,
+    tile_executor: ThreadPoolExecutor,
     output_root: Path,
     product: str,
     hour: str,
     rgba_by_zoom: dict[int, np.ndarray],
     *,
     zoom_levels: tuple[int, ...],
-) -> list[wave.SharedTileBatch]:
+    settings: WebPSettings,
+    tile_size: int = tiles.TILE_SIZE,
+) -> list[TileBatch]:
+    """Submit one job per tile across all zoom levels. Returns batches whose
+    `finish()` blocks until that zoom's tiles are written."""
     output_dir = output_root / product / hour
     output_dir.mkdir(parents=True, exist_ok=True)
-    batches: list[wave.SharedTileBatch] = []
+    batches: list[TileBatch] = []
     for zoom in sorted(zoom_levels, reverse=True):
-        batches.append(wave.submit_zoom_tiles(tile_executor, rgba_by_zoom[zoom], zoom, output_dir))
+        rgba = rgba_by_zoom[zoom]
+        tile_count_axis = 2**zoom
+        zoom_dir = output_dir / str(zoom)
+        for x_tile in range(tile_count_axis):
+            (zoom_dir / str(x_tile)).mkdir(parents=True, exist_ok=True)
+        futures = [
+            tile_executor.submit(
+                _encode_tile, rgba, zoom, x_tile, y_tile, output_dir, settings, tile_size
+            )
+            for x_tile in range(tile_count_axis)
+            for y_tile in range(tile_count_axis)
+        ]
+        batches.append(TileBatch(rgba=rgba, futures=futures))
     return batches
 
 

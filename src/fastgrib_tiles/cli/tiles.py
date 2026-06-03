@@ -37,11 +37,14 @@ def run(args: argparse.Namespace) -> int:
     for result in summary["hourResults"]:
         products = result["products"]
         print(
-            f"{result['hour']}: {result['elapsedSeconds']:.3f}s "
+            f"{result['hour']}: submit={result['submitElapsedSeconds']:.3f}s "
             f"decode={result['decode']['elapsedSeconds']:.3f}s "
             f"pack={sum(p['packSeconds'] for p in products.values()):.3f}s"
         )
-    print(f"done {summary['elapsedSeconds']:.3f}s → {summary['summaryPath']}")
+    print(
+        f"done {summary['elapsedSeconds']:.3f}s "
+        f"(drain {summary['drainSeconds']:.3f}s) → {summary['summaryPath']}"
+    )
     return 0
 
 

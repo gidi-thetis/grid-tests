@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import os
 import time
-from concurrent.futures import ProcessPoolExecutor
-from multiprocessing import get_context
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -17,19 +15,14 @@ from .config import PipelineConfig
 from . import torch_pack as pack
 
 
-def _apply_tile_writer_env(config: PipelineConfig) -> None:
-    """Sync tile writer settings used by wave.write_tile (read at import/worker spawn)."""
-    os.environ["ZOOM_LEVELS"] = ",".join(str(z) for z in config.zoom_levels)
-    os.environ["DATA_TILE_FORMAT"] = "WEBP"
-    os.environ["DATA_TILE_WEBP_LOSSLESS"] = "1" if config.webp_lossless else "0"
-    os.environ["DATA_TILE_WEBP_QUALITY"] = str(config.webp_quality)
-    os.environ["DATA_TILE_WORKERS"] = str(config.tile_workers)
-
-
 def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
-    """Run decode → project → pack → write tiles for wave, wind, and current."""
+    """Run decode → project → pack → write tiles for wave, wind, and current.
+
+    Hours pipeline: tile encodes for hour N run in the background ThreadPool
+    while hour N+1 decodes/projects/packs. All in-flight batches are drained
+    at end of run.
+    """
     config.validate()
-    _apply_tile_writer_env(config)
 
     hours = config.discover_hours()
     if not hours:
@@ -39,15 +32,14 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
     device = config.resolved_device()
     torch_device = torch.device(device)
     products = tuple(config.products)
+    settings = pack.WebPSettings(lossless=config.webp_lossless, quality=config.webp_quality)
 
     started = time.perf_counter()
     projection_plan: wave.ProjectionPlan | None = None
     hour_results: list[dict[str, Any]] = []
+    inflight: list[tuple[dict[str, Any], list[tuple[str, list[pack.TileBatch], float, float]]]] = []
 
-    with ProcessPoolExecutor(
-        max_workers=config.tile_workers,
-        mp_context=get_context(config.process_start_method),
-    ) as tile_executor:
+    with ThreadPoolExecutor(max_workers=config.tile_workers) as tile_executor:
         for hour in hours:
             hour_started = time.perf_counter()
             tensors, decode_result = decode_hour_tensors(
@@ -71,7 +63,7 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
             project_seconds = time.perf_counter() - project_started
 
             product_results: dict[str, Any] = {}
-            tile_batches: list[tuple[str, list[wave.SharedTileBatch], float]] = []
+            hour_batches: list[tuple[str, list[pack.TileBatch], float, float]] = []
 
             for product in products:
                 pack_started = time.perf_counter()
@@ -92,6 +84,7 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
                     hour,
                     rgba_by_zoom,
                     zoom_levels=config.zoom_levels,
+                    settings=settings,
                 )
                 submit_seconds = time.perf_counter() - submit_started
                 product_results[product] = {
@@ -99,20 +92,34 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
                     "submitSeconds": submit_seconds,
                     "tiles": sum(batch.tile_count for batch in batches),
                 }
-                tile_batches.append((product, batches, submit_seconds))
+                hour_batches.append((product, batches, pack_seconds, submit_seconds))
 
-            finish_started = time.perf_counter()
-            for product, batches, submit_seconds in tile_batches:
+            hour_record: dict[str, Any] = {
+                "hour": hour,
+                "decode": decode_result,
+                "buildProjectionPlanSeconds": plan_seconds,
+                "projectAllLayersSeconds": project_seconds,
+                "products": product_results,
+                "submitElapsedSeconds": time.perf_counter() - hour_started,
+            }
+            hour_results.append(hour_record)
+            inflight.append((hour_record, hour_batches))
+
+        # Drain all in-flight tile encodes
+        drain_started = time.perf_counter()
+        for hour_record, hour_batches in inflight:
+            hour_finish_started = time.perf_counter()
+            for product, batches, pack_seconds, submit_seconds in hour_batches:
                 product_finish_started = time.perf_counter()
                 total_tiles = sum(batch.finish() for batch in batches)
                 finish_seconds = time.perf_counter() - product_finish_started
                 stages = {
-                    "pack": product_results[product]["packSeconds"],
+                    "pack": pack_seconds,
                     "submitTiles": submit_seconds,
                     "finishTiles": finish_seconds,
                 }
                 pack.write_product_metadata(
-                    config.output_root / product / hour,
+                    config.output_root / product / hour_record["hour"],
                     product,
                     sum(stages.values()),
                     stages,
@@ -120,25 +127,15 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
                     tile_size=TILE_SIZE,
                     output_format="WEBP",
                 )
-                product_results[product]["finishSeconds"] = finish_seconds
-                product_results[product]["tiles"] = total_tiles
-            finish_all_seconds = time.perf_counter() - finish_started
-
-            hour_results.append(
-                {
-                    "hour": hour,
-                    "elapsedSeconds": time.perf_counter() - hour_started,
-                    "decode": decode_result,
-                    "buildProjectionPlanSeconds": plan_seconds,
-                    "projectAllLayersSeconds": project_seconds,
-                    "products": product_results,
-                    "finishAllTilesSeconds": finish_all_seconds,
-                }
-            )
+                hour_record["products"][product]["finishSeconds"] = finish_seconds
+                hour_record["products"][product]["tiles"] = total_tiles
+            hour_record["finishAllTilesSeconds"] = time.perf_counter() - hour_finish_started
+        drain_seconds = time.perf_counter() - drain_started
 
     elapsed = time.perf_counter() - started
     summary = {
         "elapsedSeconds": elapsed,
+        "drainSeconds": drain_seconds,
         "baseCacheDir": str(config.base_cache_dir),
         "outputRoot": str(config.output_root),
         "device": device,
