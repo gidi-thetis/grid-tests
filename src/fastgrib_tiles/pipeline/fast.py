@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from fastgrib_tiles.extractor import decode_hour
+from fastgrib_tiles.extractor import decode_hour_tensors
 from fastgrib_tiles.packing import wave
 from fastgrib_tiles.packing.tiles import TILE_SIZE, build_mercator_resample_plan
 
@@ -38,7 +38,6 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
     config.output_root.mkdir(parents=True, exist_ok=True)
     device = config.resolved_device()
     torch_device = torch.device(device)
-    max_zoom = max(config.zoom_levels)
     products = tuple(config.products)
 
     started = time.perf_counter()
@@ -51,50 +50,38 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
     ) as tile_executor:
         for hour in hours:
             hour_started = time.perf_counter()
-            arrays, decode_result = decode_hour(
+            tensors, decode_result = decode_hour_tensors(
                 config.base_cache_dir, hour, device=torch_device
             )
 
             if projection_plan is None:
                 plan_started = time.perf_counter()
+                plan_map_size = TILE_SIZE * (2 ** max(config.zoom_levels))
                 projection_plan = build_mercator_resample_plan(
-                    arrays["wave_mwd"].shape, device=torch_device
+                    tuple(tensors["wave_mwd"].shape),
+                    map_size=plan_map_size,
+                    device=torch_device,
                 )
                 plan_seconds = time.perf_counter() - plan_started
             else:
                 plan_seconds = 0.0
 
             project_started = time.perf_counter()
-            projected_list, valid = pack.project_arrays_torch(
-                [arrays[layer_id] for layer_id in pack.LAYER_ORDER],
-                projection_plan,
-                device=torch_device,
-            )
-            projected = dict(zip(pack.RESAMPLE_LAYER_ORDER, projected_list, strict=True))
+            projected, valid = pack.project_tensors_torch(tensors, projection_plan)
             project_seconds = time.perf_counter() - project_started
 
             product_results: dict[str, Any] = {}
             tile_batches: list[tuple[str, list[wave.SharedTileBatch], float]] = []
 
             for product in products:
-                layer_ids = pack.PRODUCT_LAYER_IDS[product]
                 pack_started = time.perf_counter()
-                if product == "wave":
-                    rgba = pack.pack_wave_torch(
-                        projected[layer_ids[0]],
-                        projected[layer_ids[1]],
-                        projected[layer_ids[2]],
-                        valid,
-                        device=torch_device,
-                    )
-                else:
-                    rgba = pack.pack_vector_torch(
-                        projected[layer_ids[0]],
-                        projected[layer_ids[1]],
-                        valid,
-                        product,
-                        device=torch_device,
-                    )
+                rgba_by_zoom = pack.build_product_zoom_rgba(
+                    product,
+                    projected,
+                    valid,
+                    config.zoom_levels,
+                    tile_size=TILE_SIZE,
+                )
                 pack_seconds = time.perf_counter() - pack_started
 
                 submit_started = time.perf_counter()
@@ -103,9 +90,8 @@ def run_fast_pipeline(config: PipelineConfig) -> dict[str, Any]:
                     config.output_root,
                     product,
                     hour,
-                    rgba,
+                    rgba_by_zoom,
                     zoom_levels=config.zoom_levels,
-                    max_zoom_level=max_zoom,
                 )
                 submit_seconds = time.perf_counter() - submit_started
                 product_results[product] = {

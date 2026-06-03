@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mmap
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -50,12 +51,12 @@ def decode_codestream(row: dict[str, Any]) -> np.ndarray:
                 payload.release()
 
 
-def scale_and_expand(
+def scale_and_expand_tensor(
     row: dict[str, Any],
     decoded: np.ndarray,
     *,
     device: torch.device | str | None = None,
-) -> np.ndarray:
+) -> torch.Tensor:
     target_device = torch.device(device) if device is not None else best_torch_device()
     raw = torch.from_numpy(np.asarray(decoded).reshape(-1)).to(device=target_device, dtype=torch.float32)
     binary_scale = float(2.0 ** int(row["binaryScaleFactor"]))
@@ -66,7 +67,7 @@ def scale_and_expand(
     nj = int(row["Nj"])
     full_count = ni * nj
     if not row["bitmapPresent"]:
-        return values.reshape(nj, ni).cpu().numpy().astype(np.float32, copy=False)
+        return values.reshape(nj, ni)
 
     indices_np = fastgrib_native.bitmap_indices(
         row["sourceFile"],
@@ -77,7 +78,31 @@ def scale_and_expand(
     indices = torch.from_numpy(np.asarray(indices_np)).to(device=target_device, dtype=torch.int64)
     full = torch.full((full_count,), float("nan"), device=target_device, dtype=torch.float32)
     full[indices] = values
-    return full.reshape(nj, ni).cpu().numpy()
+    return full.reshape(nj, ni)
+
+
+def scale_and_expand(
+    row: dict[str, Any],
+    decoded: np.ndarray,
+    *,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    return scale_and_expand_tensor(row, decoded, device=device).cpu().numpy()
+
+
+def decode_layer_tensor(
+    row: dict[str, Any],
+    *,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    decode_started = time.perf_counter()
+    decoded = decode_codestream(row)
+    decode_seconds = time.perf_counter() - decode_started
+
+    scale_started = time.perf_counter()
+    values = scale_and_expand_tensor(row, decoded, device=device)
+    scale_seconds = time.perf_counter() - scale_started
+    return values, {"jpeg2000Decode": decode_seconds, "scaleExpand": scale_seconds}
 
 
 def decode_layer(
@@ -85,14 +110,59 @@ def decode_layer(
     *,
     device: torch.device | str | None = None,
 ) -> tuple[np.ndarray, dict[str, float]]:
-    decode_started = time.perf_counter()
-    decoded = decode_codestream(row)
-    decode_seconds = time.perf_counter() - decode_started
+    tensor, timings = decode_layer_tensor(row, device=device)
+    return tensor.cpu().numpy(), timings
 
-    scale_started = time.perf_counter()
-    values = scale_and_expand(row, decoded, device=device)
-    scale_seconds = time.perf_counter() - scale_started
-    return values, {"jpeg2000Decode": decode_seconds, "scaleExpand": scale_seconds}
+
+def _layer_summary(tensor_shape: tuple[int, ...], elapsed: float, timings: dict[str, float]) -> dict[str, Any]:
+    return {
+        "elapsedSeconds": elapsed,
+        "timings": timings,
+        "shape": list(tensor_shape),
+        "dtype": "float32",
+    }
+
+
+def decode_hour_tensors(
+    base_cache_dir: str | Path,
+    hour: str,
+    *,
+    layer_order: tuple[str, ...] = DEFAULT_LAYER_ORDER,
+    device: torch.device | str | None = None,
+    max_workers: int | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Decode an hour's layers in parallel and return on-device float32 tensors."""
+    started = time.perf_counter()
+    scan_started = time.perf_counter()
+    layers = native_scan_hour(base_cache_dir, hour)
+    scan_seconds = time.perf_counter() - scan_started
+
+    workers = max_workers if max_workers is not None else len(layer_order)
+    workers = max(1, min(workers, len(layer_order)))
+
+    def _decode(layer_id: str) -> tuple[str, torch.Tensor, dict[str, float], float]:
+        layer_started = time.perf_counter()
+        tensor, timings = decode_layer_tensor(layers[layer_id], device=device)
+        return layer_id, tensor, timings, time.perf_counter() - layer_started
+
+    tensors: dict[str, torch.Tensor] = {}
+    layer_results: dict[str, Any] = {}
+    if workers == 1:
+        for layer_id in layer_order:
+            _, tensor, timings, elapsed = _decode(layer_id)
+            tensors[layer_id] = tensor
+            layer_results[layer_id] = _layer_summary(tuple(tensor.shape), elapsed, timings)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for layer_id, tensor, timings, elapsed in executor.map(_decode, layer_order):
+                tensors[layer_id] = tensor
+                layer_results[layer_id] = _layer_summary(tuple(tensor.shape), elapsed, timings)
+
+    return tensors, {
+        "elapsedSeconds": time.perf_counter() - started,
+        "scanSeconds": scan_seconds,
+        "layers": layer_results,
+    }
 
 
 def decode_hour(
@@ -102,26 +172,8 @@ def decode_hour(
     layer_order: tuple[str, ...] = DEFAULT_LAYER_ORDER,
     device: torch.device | str | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    started = time.perf_counter()
-    scan_started = time.perf_counter()
-    layers = native_scan_hour(base_cache_dir, hour)
-    scan_seconds = time.perf_counter() - scan_started
-
-    arrays: dict[str, np.ndarray] = {}
-    layer_results: dict[str, Any] = {}
-    for layer_id in layer_order:
-        layer_started = time.perf_counter()
-        values, timings = decode_layer(layers[layer_id], device=device)
-        arrays[layer_id] = values
-        layer_results[layer_id] = {
-            "elapsedSeconds": time.perf_counter() - layer_started,
-            "timings": timings,
-            "shape": list(values.shape),
-            "dtype": str(values.dtype),
-        }
-
-    return arrays, {
-        "elapsedSeconds": time.perf_counter() - started,
-        "scanSeconds": scan_seconds,
-        "layers": layer_results,
-    }
+    tensors, result = decode_hour_tensors(
+        base_cache_dir, hour, layer_order=layer_order, device=device
+    )
+    arrays = {layer_id: tensor.cpu().numpy() for layer_id, tensor in tensors.items()}
+    return arrays, result

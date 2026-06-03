@@ -220,23 +220,18 @@ def _pad_lon_wrap(tensor: torch.Tensor) -> torch.Tensor:
     return torch.cat((tensor, tensor[..., :1]), dim=-1)
 
 
-def resample_latlon_layers(
-    arrays: list[np.ndarray],
+def resample_latlon_tensors(
+    tensors: list[torch.Tensor],
     plan: MercatorResamplePlan,
     *,
-    device: torch.device | None = None,
-    return_tensors: bool = False,
     mask_threshold: float = 0.5,
-) -> tuple[list[np.ndarray] | list[torch.Tensor], np.ndarray | torch.Tensor]:
-    """Bilinearly resample regular lat/lon layers onto a dense Web Mercator grid."""
-    if not arrays:
-        raise ValueError("resample_latlon_layers requires at least one array")
-    device = device or plan.grid.device
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    """Bilinearly resample on-device lat/lon tensors onto a dense Web Mercator grid."""
+    if not tensors:
+        raise ValueError("resample_latlon_tensors requires at least one tensor")
+    device = plan.grid.device
     stack = torch.stack(
-        [
-            torch.from_numpy(array.astype(np.float32, copy=False)).to(device=device)
-            for array in arrays
-        ],
+        [tensor.to(device=device, dtype=torch.float32, non_blocking=True) for tensor in tensors],
         dim=0,
     )
     finite = torch.isfinite(stack)
@@ -260,6 +255,24 @@ def resample_latlon_layers(
     )[0]
     valid = sampled_mask.max(dim=0).values > mask_threshold
     projected = [torch.where(valid, layer, torch.nan) for layer in sampled]
+    return projected, valid
+
+
+def resample_latlon_layers(
+    arrays: list[np.ndarray],
+    plan: MercatorResamplePlan,
+    *,
+    device: torch.device | None = None,
+    return_tensors: bool = False,
+    mask_threshold: float = 0.5,
+) -> tuple[list[np.ndarray] | list[torch.Tensor], np.ndarray | torch.Tensor]:
+    """Bilinearly resample regular lat/lon layers onto a dense Web Mercator grid."""
+    target_device = device or plan.grid.device
+    tensors = [
+        torch.from_numpy(array.astype(np.float32, copy=False)).to(device=target_device)
+        for array in arrays
+    ]
+    projected, valid = resample_latlon_tensors(tensors, plan, mask_threshold=mask_threshold)
     if return_tensors:
         return projected, valid
     return (
