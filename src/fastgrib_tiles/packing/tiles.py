@@ -253,7 +253,9 @@ def resample_latlon_tensors(
         align_corners=True,
         padding_mode="zeros",
     )[0]
-    valid = sampled_mask.max(dim=0).values > mask_threshold
+    # On MPS, .max(dim=0).values is ~170x slower than .amax(dim=0)
+    # because it also computes argmax via a slow indices path.
+    valid = sampled_mask.amax(dim=0) > mask_threshold
     projected = [torch.where(valid, layer, torch.nan) for layer in sampled]
     return projected, valid
 
