@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Wave Data Tile Viewer</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIINfQ9BDLQzF8qVSPkvbXykvUqJjcww/6E="
+      crossorigin=""
+    />
+    <style>
+      html,
+      body,
+      #map {
+        height: 100%;
+        width: 100%;
+        margin: 0;
+      }
+
+      body {
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #0f1115;
+        overflow: hidden;
+      }
+
+      /* Inline Leaflet layout essentials so the app still behaves correctly if
+         the CDN stylesheet is blocked or slow to load. */
+      .leaflet-container {
+        overflow: hidden;
+        position: relative;
+        outline-style: none;
+        background: #121620;
+      }
+
+      .leaflet-pane,
+      .leaflet-tile,
+      .leaflet-marker-icon,
+      .leaflet-marker-shadow,
+      .leaflet-tile-container,
+      .leaflet-pane > svg,
+      .leaflet-pane > canvas,
+      .leaflet-zoom-box,
+      .leaflet-image-layer,
+      .leaflet-layer {
+        position: absolute;
+        left: 0;
+        top: 0;
+      }
+
+      .leaflet-tile,
+      .leaflet-marker-icon,
+      .leaflet-marker-shadow {
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+
+      .leaflet-tile {
+        width: 256px;
+        height: 256px;
+        border: 0;
+      }
+
+      .leaflet-pane {
+        z-index: 400;
+      }
+
+      .leaflet-tile-pane {
+        z-index: 200;
+      }
+
+      .leaflet-overlay-pane {
+        z-index: 400;
+      }
+
+      .leaflet-shadow-pane {
+        z-index: 500;
+      }
+
+      .leaflet-marker-pane {
+        z-index: 600;
+      }
+
+      .leaflet-tooltip-pane {
+        z-index: 650;
+      }
+
+      .leaflet-popup-pane {
+        z-index: 700;
+      }
+
+      .leaflet-map-pane canvas {
+        z-index: 100;
+      }
+
+      .leaflet-control {
+        position: relative;
+        z-index: 800;
+        pointer-events: auto;
+      }
+
+      .leaflet-top,
+      .leaflet-bottom {
+        position: absolute;
+        z-index: 1000;
+        pointer-events: none;
+      }
+
+      .leaflet-top {
+        top: 0;
+      }
+
+      .leaflet-right {
+        right: 0;
+      }
+
+      .leaflet-bottom {
+        bottom: 0;
+      }
+
+      .leaflet-left {
+        left: 0;
+      }
+
+      .panel {
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        z-index: 1000;
+        width: 300px;
+        color: #eceff4;
+        background: rgba(15, 17, 21, 0.86);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 10px;
+        padding: 12px;
+        backdrop-filter: blur(8px);
+      }
+
+      .panel h1 {
+        font-size: 15px;
+        margin: 0 0 8px;
+      }
+
+      .panel label {
+        display: grid;
+        gap: 4px;
+        margin: 8px 0;
+        font-size: 12px;
+        color: #c6cad3;
+      }
+
+      .panel input,
+      .panel select,
+      .panel button {
+        font: inherit;
+      }
+
+      .panel input,
+      .panel select {
+        color: #eceff4;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+
+      .panel button {
+        cursor: pointer;
+        border: 0;
+        border-radius: 6px;
+        padding: 7px 10px;
+        color: #0f1115;
+        background: #9ecbff;
+        font-weight: 600;
+      }
+
+      .stats {
+        margin-top: 10px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #c6cad3;
+      }
+
+      .legend {
+        display: grid;
+        gap: 4px;
+        margin-top: 10px;
+        font-size: 12px;
+        color: #c6cad3;
+      }
+
+      .wave-overlay {
+        mix-blend-mode: normal;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div class="panel">
+      <h1>Vector Tile Viewer</h1>
+      <label>
+        Product
+        <select id="product">
+          <option value="wave">Waves</option>
+          <option value="wind">Wind</option>
+          <option value="current">Currents</option>
+        </select>
+      </label>
+      <label>
+        Forecast hour
+        <select id="hour">
+          <option>f000</option>
+          <option>f001</option>
+          <option>f002</option>
+          <option>f003</option>
+          <option>f004</option>
+        </select>
+      </label>
+      <label>
+        Particle count
+        <input id="particles" type="range" min="500" max="12000" step="250" value="8500" />
+      </label>
+      <label>
+        Animation speed
+        <input id="speed" type="range" min="0.1" max="5" step="0.1" value="1.4" />
+      </label>
+      <button id="reload">Reload tiles</button>
+      <div class="legend">
+        <div id="legend-primary">Short pale dashes follow mean wave direction.</div>
+        <div id="legend-secondary">Brightness and length rise slightly with wave height.</div>
+      </div>
+      <div class="stats" id="stats">Loading...</div>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script>
+      const TILE_SIZE = 256;
+      const MIN_DATA_ZOOM = 2;
+      const MAX_DATA_ZOOM = 4;
+      const PRODUCTS = {
+        wave: {
+          root: "data_tiles_wave_sincos_q70",
+          primaryLegend: "Short pale dashes follow mean wave direction.",
+          secondaryLegend: "Brightness and length rise slightly with wave height.",
+          trailFade: 0.28,
+          maxAge: 110,
+          baseStep: 0.72,
+          intensityStep: 0.08,
+          intensityScale: 10,
+        },
+        wind: {
+          root: "data_tiles_wind_vector_q70",
+          primaryLegend: "Fast white/yellow streaks follow 10m wind flow.",
+          secondaryLegend: "Color and length rise with wind speed.",
+          trailFade: 0.22,
+          maxAge: 58,
+          baseStep: 1.35,
+          intensityStep: 0.07,
+          intensityScale: 30,
+        },
+        current: {
+          root: "data_tiles_current_vector_q70",
+          primaryLegend: "Slower cyan streamlines follow surface ocean currents.",
+          secondaryLegend: "Brighter strokes indicate stronger current speed.",
+          trailFade: 0.18,
+          maxAge: 78,
+          baseStep: 0.62,
+          intensityStep: 0.13,
+          intensityScale: 2.2,
+        },
+      };
+
+      const map = L.map("map", {
+        center: [15, 0],
+        zoom: 3,
+        minZoom: 2,
+        maxZoom: 6,
+        worldCopyJump: false,
+        maxBounds: [
+          [-85.05112878, -180],
+          [85.05112878, 180],
+        ],
+        maxBoundsViscosity: 0.6,
+      });
+
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        noWrap: true,
+        attribution: "&copy; OpenStreetMap contributors",
+      }).addTo(map);
+
+      const overlayPane = map.getPanes().overlayPane;
+      const canvas = L.DomUtil.create("canvas", "wave-overlay", overlayPane);
+      canvas.style.position = "absolute";
+      canvas.style.pointerEvents = "none";
+      const ctx = canvas.getContext("2d", { alpha: true });
+
+      const productSelect = document.getElementById("product");
+      const hourSelect = document.getElementById("hour");
+      const particleInput = document.getElementById("particles");
+      const speedInput = document.getElementById("speed");
+      const statsEl = document.getElementById("stats");
+      const legendPrimary = document.getElementById("legend-primary");
+      const legendSecondary = document.getElementById("legend-secondary");
+      document.getElementById("reload").addEventListener("click", () => reset(true));
+      productSelect.addEventListener("change", () => reset(true));
+      hourSelect.addEventListener("change", () => reset(true));
+      particleInput.addEventListener("input", () => seedParticles());
+
+      const tileCache = new Map();
+      let metadata = null;
+      let particles = [];
+      let frame = 0;
+      let missingTileCount = 0;
+      let loadedTileCount = 0;
+
+      function clamp(value, min, max) {
+        return Math.max(min, Math.min(max, value));
+      }
+
+      function wrapLng(lng) {
+        return ((((lng + 180) % 360) + 360) % 360) - 180;
+      }
+
+      function dataZoom() {
+        return clamp(Math.floor(map.getZoom()), MIN_DATA_ZOOM, MAX_DATA_ZOOM);
+      }
+
+      function activeProduct() {
+        return PRODUCTS[productSelect.value];
+      }
+
+      function lonLatToTilePixel(lat, lng, z) {
+        const sinLat = Math.sin((clamp(lat, -85.05112878, 85.05112878) * Math.PI) / 180);
+        const n = 2 ** z;
+        const x = ((wrapLng(lng) + 180) / 360) * n;
+        const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * n;
+        const tileX = ((Math.floor(x) % n) + n) % n;
+        const tileY = clamp(Math.floor(y), 0, n - 1);
+        return {
+          tileX,
+          tileY,
+          px: clamp(Math.floor((x - Math.floor(x)) * TILE_SIZE), 0, TILE_SIZE - 1),
+          py: clamp(Math.floor((y - Math.floor(y)) * TILE_SIZE), 0, TILE_SIZE - 1),
+        };
+      }
+
+      function tileUrl(product, hour, z, x, y) {
+        return `${product.root}/${hour}/${z}/${x}/${y}.webp`;
+      }
+
+      async function loadMetadata() {
+        const response = await fetch(`${activeProduct().root}/${hourSelect.value}/metadata.json`);
+        if (!response.ok) throw new Error(`metadata ${response.status}`);
+        metadata = await response.json();
+      }
+
+      function getTile(productKey, hour, z, x, y) {
+        const key = `${productKey}/${hour}/${z}/${x}/${y}`;
+        const cached = tileCache.get(key);
+        if (cached) return cached;
+
+        const product = PRODUCTS[productKey];
+        const record = { status: "loading", imageData: null };
+        tileCache.set(key, record);
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          const tileCanvas = document.createElement("canvas");
+          tileCanvas.width = TILE_SIZE;
+          tileCanvas.height = TILE_SIZE;
+          const tileCtx = tileCanvas.getContext("2d", { willReadFrequently: true });
+          tileCtx.drawImage(img, 0, 0);
+          record.imageData = tileCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE);
+          record.status = "ready";
+          loadedTileCount += 1;
+        };
+        img.onerror = () => {
+          record.status = "error";
+          missingTileCount += 1;
+        };
+        img.src = tileUrl(product, hour, z, x, y);
+        return record;
+      }
+
+      function decodeAt(lat, lng) {
+        const z = dataZoom();
+        const pos = lonLatToTilePixel(lat, lng, z);
+        const tile = getTile(productSelect.value, hourSelect.value, z, pos.tileX, pos.tileY);
+        if (tile.status !== "ready") return null;
+        const idx = (pos.py * TILE_SIZE + pos.px) * 4;
+        const data = tile.imageData.data;
+        if (data[idx + 3] === 0) return null;
+
+        const channels = metadata.channels;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const values = [r, g, b].map((raw, i) => {
+          const channel = channels[i];
+          return (raw / 255) * (channel.max - channel.min) + channel.min;
+        });
+        return { east: values[0], north: values[1], intensity: values[2] };
+      }
+
+      function randomLatLngInView() {
+        const bounds = map.getBounds();
+        return {
+          lat: bounds.getSouth() + Math.random() * (bounds.getNorth() - bounds.getSouth()),
+          lng: bounds.getWest() + Math.random() * (bounds.getEast() - bounds.getWest()),
+          age: Math.random() * activeProduct().maxAge,
+          phase: Math.random(),
+        };
+      }
+
+      function seedParticles() {
+        const count = Number(particleInput.value);
+        particles = Array.from({ length: count }, randomLatLngInView);
+      }
+
+      function clearOverlay() {
+        const size = map.getSize();
+        ctx.clearRect(0, 0, size.x, size.y);
+      }
+
+      function resizeCanvas() {
+        const size = map.getSize();
+        const dpr = window.devicePixelRatio || 1;
+        const width = Math.round(size.x * dpr);
+        const height = Math.round(size.y * dpr);
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        canvas.style.width = `${size.x}px`;
+        canvas.style.height = `${size.y}px`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const topLeft = map.containerPointToLayerPoint([0, 0]);
+        L.DomUtil.setPosition(canvas, topLeft);
+      }
+
+      function smoothstep(edge0, edge1, value) {
+        const x = clamp((value - edge0) / (edge1 - edge0), 0, 1);
+        return x * x * (3 - 2 * x);
+      }
+
+      function particleOpacity(age, maxAge) {
+        const t = clamp(age / maxAge, 0, 1);
+        const fadeIn = smoothstep(0, 0.22, t);
+        const fadeOut = 1 - smoothstep(0.58, 1, t);
+        return fadeIn * fadeOut;
+      }
+
+      function colorForWave(height, opacity) {
+        const t = clamp(height / 7, 0, 1);
+        const r = Math.round(105 + t * 55);
+        const g = Math.round(155 + t * 45);
+        const b = Math.round(205 + t * 35);
+        const a = (0.18 + t * 0.16) * opacity;
+        return `rgba(${r}, ${g}, ${b}, ${a})`;
+      }
+
+      function colorForWind(speed, opacity) {
+        const t = clamp(speed / 28, 0, 1);
+        const r = Math.round(155 + t * 55);
+        const g = Math.round(170 + t * 38);
+        const b = Math.round(185 - t * 55);
+        const a = (0.14 + t * 0.18) * opacity;
+        return `rgba(${r}, ${g}, ${b}, ${a})`;
+      }
+
+      function colorForCurrent(speed, opacity) {
+        const t = clamp(speed / 2.0, 0, 1);
+        const r = Math.round(45 + t * 30);
+        const g = Math.round(125 + t * 45);
+        const b = Math.round(155 + t * 35);
+        const a = (0.14 + t * 0.2) * opacity;
+        return `rgba(${r}, ${g}, ${b}, ${a})`;
+      }
+
+      function normalizedVector(east, north) {
+        const len = Math.hypot(east, north) || 1;
+        return { east: east / len, north: north / len };
+      }
+
+      function drawWaveFront(point, east, north, height, opacity) {
+        const travel = normalizedVector(east, north);
+        const zoomScale = Math.pow(1.08, map.getZoom() - 3);
+        const length = (7 + clamp(height, 0, 10) * 1.1) * zoomScale;
+        const crestX = -travel.north;
+        const crestY = -travel.east;
+        const travelX = travel.east;
+        const travelY = -travel.north;
+        const cx = point.x;
+        const cy = point.y;
+
+        ctx.strokeStyle = colorForWave(height, opacity);
+        ctx.lineWidth = 1.15;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(cx - crestX * length * 0.5, cy - crestY * length * 0.5);
+        ctx.lineTo(cx + crestX * length * 0.5, cy + crestY * length * 0.5);
+        ctx.stroke();
+      }
+
+      function drawVectorStreak(point, nextPoint, east, north, intensity, kind, opacity) {
+        const travel = normalizedVector(east, north);
+        const isWind = kind === "wind";
+        const zoomScale = Math.pow(1.04, map.getZoom() - 3);
+        const scale = isWind ? clamp(intensity / 30, 0, 1) : clamp(intensity / 2, 0, 1);
+        const length = (isWind ? 6 : 5) + scale * (isWind ? 10 : 7);
+        const tail = length * zoomScale * 0.65;
+        const dx = travel.east;
+        const dy = -travel.north;
+
+        ctx.strokeStyle = isWind ? colorForWind(intensity, opacity) : colorForCurrent(intensity, opacity);
+        ctx.lineWidth = isWind ? 0.95 : 1.05;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(point.x - dx * tail, point.y - dy * tail);
+        ctx.lineTo(nextPoint.x, nextPoint.y);
+        ctx.stroke();
+      }
+
+      function animate() {
+        frame += 1;
+        resizeCanvas();
+        const size = map.getSize();
+        const product = activeProduct();
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.fillStyle = `rgba(0, 0, 0, ${product.trailFade})`;
+        ctx.fillRect(0, 0, size.x, size.y);
+        ctx.globalCompositeOperation = "source-over";
+
+        let validSamples = 0;
+        const speed = Number(speedInput.value);
+        const productKey = productSelect.value;
+        for (const p of particles) {
+          const sample = decodeAt(p.lat, p.lng);
+          if (!sample || p.age > product.maxAge) {
+            Object.assign(p, randomLatLngInView());
+            continue;
+          }
+
+          validSamples += 1;
+          const point = map.latLngToContainerPoint([p.lat, p.lng]);
+          const travel = normalizedVector(sample.east, sample.north);
+          const normalizedIntensity = clamp(sample.intensity / product.intensityScale, 0, 1);
+          const stepPixels =
+            (product.baseStep + normalizedIntensity * product.intensityStep * product.intensityScale) *
+            speed;
+          const nextPoint = L.point(
+            point.x + travel.east * stepPixels,
+            point.y - travel.north * stepPixels
+          );
+          const nextLatLng = map.containerPointToLatLng(nextPoint);
+          p.lng = nextLatLng.lng;
+          p.lat = nextLatLng.lat;
+          p.lng = wrapLng(p.lng);
+          p.lat = clamp(p.lat, -85, 85);
+          p.age += 1;
+          const opacity = particleOpacity(p.age, product.maxAge);
+
+          if (productKey === "wave") {
+            drawWaveFront(point, sample.east, sample.north, sample.intensity, opacity);
+          } else {
+            drawVectorStreak(
+              point,
+              nextPoint,
+              sample.east,
+              sample.north,
+              sample.intensity,
+              productKey,
+              opacity
+            );
+          }
+        }
+
+        if (frame % 15 === 0) {
+          statsEl.innerHTML = [
+            `product: <b>${productSelect.options[productSelect.selectedIndex].text}</b>`,
+            `hour: <b>${hourSelect.value}</b>`,
+            `data zoom: <b>${dataZoom()}</b>`,
+            `particles: <b>${particles.length}</b>`,
+            `valid samples: <b>${validSamples}</b>`,
+            `tiles loaded: <b>${loadedTileCount}</b>`,
+            `tile misses: <b>${missingTileCount}</b>`,
+          ].join("<br />");
+        }
+
+        requestAnimationFrame(animate);
+      }
+
+      async function reset(clearTiles) {
+        if (clearTiles) {
+          tileCache.clear();
+          missingTileCount = 0;
+          loadedTileCount = 0;
+        }
+        clearOverlay();
+        legendPrimary.textContent = activeProduct().primaryLegend;
+        legendSecondary.textContent = activeProduct().secondaryLegend;
+        await loadMetadata();
+        seedParticles();
+      }
+
+      map.on("moveend zoomend resize", () => {
+        seedParticles();
+      });
+
+      reset(true)
+        .then(() => {
+          setTimeout(() => {
+            map.invalidateSize();
+            resizeCanvas();
+            seedParticles();
+          }, 0);
+          animate();
+        })
+        .catch((error) => {
+          statsEl.textContent = `Failed to load data tiles: ${error.message}. Serve this repo with python -m http.server and open http://localhost:8000/wave_tile_viewer.html`;
+        });
+    </script>
+  </body>
+</html>

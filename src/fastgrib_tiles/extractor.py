@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import mmap
+import time
+from pathlib import Path
+from typing import Any
+
+import imagecodecs
+import numpy as np
+import torch
+
+import fastgrib_native
+
+
+DEFAULT_LAYER_ORDER = ("wave_mwd", "wave_swh", "wind_10u", "wind_10v", "current_u", "current_v")
+
+
+def best_torch_device() -> torch.device:
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def native_scan_hour(base_cache_dir: str | Path, hour: str) -> dict[str, dict[str, Any]]:
+    selected: dict[str, dict[str, Any]] = {}
+    hour_dir = Path(base_cache_dir) / hour
+    for grib_path in sorted(hour_dir.glob("*.grib2")):
+        for row in fastgrib_native.index_file(str(grib_path), True):
+            layer_id = row["targetId"]
+            if layer_id and layer_id not in selected:
+                selected[layer_id] = dict(row)
+    missing = [layer_id for layer_id in DEFAULT_LAYER_ORDER if layer_id not in selected]
+    if missing:
+        raise RuntimeError(f"Missing target layer(s) in {hour_dir}: {', '.join(missing)}")
+    return selected
+
+
+def decode_codestream(row: dict[str, Any]) -> np.ndarray:
+    path = Path(row["sourceFile"])
+    offset = int(row["section7PayloadOffset"])
+    length = int(row["section7PayloadLength"])
+    with path.open("rb") as file_obj:
+        with mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            payload = memoryview(mapped)[offset : offset + length]
+            try:
+                return imagecodecs.jpeg2k_decode(payload)
+            finally:
+                payload.release()
+
+
+def scale_and_expand(
+    row: dict[str, Any],
+    decoded: np.ndarray,
+    *,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    target_device = torch.device(device) if device is not None else best_torch_device()
+    raw = torch.from_numpy(np.asarray(decoded).reshape(-1)).to(device=target_device, dtype=torch.float32)
+    binary_scale = float(2.0 ** int(row["binaryScaleFactor"]))
+    decimal_scale = float(10.0 ** int(row["decimalScaleFactor"]))
+    values = (float(row["referenceValue"]) + raw * binary_scale) / decimal_scale
+
+    ni = int(row["Ni"])
+    nj = int(row["Nj"])
+    full_count = ni * nj
+    if not row["bitmapPresent"]:
+        return values.reshape(nj, ni).cpu().numpy().astype(np.float32, copy=False)
+
+    indices_np = fastgrib_native.bitmap_indices(
+        row["sourceFile"],
+        int(row["section6Offset"]),
+        int(row["section6Length"]),
+        full_count,
+    )
+    indices = torch.from_numpy(np.asarray(indices_np)).to(device=target_device, dtype=torch.int64)
+    full = torch.full((full_count,), float("nan"), device=target_device, dtype=torch.float32)
+    full[indices] = values
+    return full.reshape(nj, ni).cpu().numpy()
+
+
+def decode_layer(
+    row: dict[str, Any],
+    *,
+    device: torch.device | str | None = None,
+) -> tuple[np.ndarray, dict[str, float]]:
+    decode_started = time.perf_counter()
+    decoded = decode_codestream(row)
+    decode_seconds = time.perf_counter() - decode_started
+
+    scale_started = time.perf_counter()
+    values = scale_and_expand(row, decoded, device=device)
+    scale_seconds = time.perf_counter() - scale_started
+    return values, {"jpeg2000Decode": decode_seconds, "scaleExpand": scale_seconds}
+
+
+def decode_hour(
+    base_cache_dir: str | Path,
+    hour: str,
+    *,
+    layer_order: tuple[str, ...] = DEFAULT_LAYER_ORDER,
+    device: torch.device | str | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    started = time.perf_counter()
+    scan_started = time.perf_counter()
+    layers = native_scan_hour(base_cache_dir, hour)
+    scan_seconds = time.perf_counter() - scan_started
+
+    arrays: dict[str, np.ndarray] = {}
+    layer_results: dict[str, Any] = {}
+    for layer_id in layer_order:
+        layer_started = time.perf_counter()
+        values, timings = decode_layer(layers[layer_id], device=device)
+        arrays[layer_id] = values
+        layer_results[layer_id] = {
+            "elapsedSeconds": time.perf_counter() - layer_started,
+            "timings": timings,
+            "shape": list(values.shape),
+            "dtype": str(values.dtype),
+        }
+
+    return arrays, {
+        "elapsedSeconds": time.perf_counter() - started,
+        "scanSeconds": scan_seconds,
+        "layers": layer_results,
+    }

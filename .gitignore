@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Native / local build
+*.cpython-*.so
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Project data (large / generated)
+s3_downloads/
+.cache/
+*.grib2
+*.grib
+
+# Pipeline outputs
+output/
+combined_*_tiles*/
+data_tiles_*/
+decoded_*/
+bench_*/
+
+# Logs and benchmarks (keep structure, ignore generated JSON)
+logs/*.json
+!logs/.gitkeep
+
+# Docker / cloud scratch
+/tmp/
+
+# Viewer / canvas artifacts
+*.canvas.status.json
+
+# Legacy egg-info at old paths
+fastgrib_tiles.egg-info/

@@ -1,0 +1,6 @@
+pygrib
+numpy
+Pillow
+torch
+pybind11
+imagecodecs

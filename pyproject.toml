@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "pybind11>=2.12"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastgrib-tiles"
+version = "0.1.0"
+description = "Fast targeted GRIB2 JPEG2000 extraction and Web Mercator data tiles"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "imagecodecs",
+  "numpy",
+  "Pillow",
+  "torch",
+]
+
+[project.optional-dependencies]
+validation = ["pygrib"]
+build = ["pybind11"]
+dev = ["pygrib", "pybind11"]
+
+[project.scripts]
+fastgrib-tiles = "fastgrib_tiles.cli.tiles:main"
+fastgrib-smoke = "fastgrib_tiles.cli.smoke:main"
+fastgrib = "fastgrib_tiles.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

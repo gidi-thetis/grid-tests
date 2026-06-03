@@ -1,0 +1,30 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    AWS_EC2_METADATA_DISABLED=false
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    awscli \
+    build-essential \
+    curl \
+    gfortran \
+    libeccodes-dev \
+    libeccodes-tools \
+    libjpeg-dev \
+    libpng-dev \
+    libwebp-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt pyproject.toml setup.py MANIFEST.in README.md ./
+COPY src ./src
+
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install -r requirements.txt \
+    && pip install --no-cache-dir -e ".[validation]"
+
+COPY scripts/aws/aws_benchmark_runner.py /app/aws_benchmark_runner.py
+
+ENTRYPOINT ["python", "/app/aws_benchmark_runner.py"]
