@@ -135,18 +135,28 @@ def pack_wave_rgba_tensor(
 
 
 def pack_vector_rgba_tensor(
-    east: torch.Tensor,
-    north: torch.Tensor,
+    u: torch.Tensor,
+    v: torch.Tensor,
     valid: torch.Tensor,
     product: str,
 ) -> torch.Tensor:
+    """Pack a vector product as (east_unit, north_unit, speed, alpha).
+
+    R/G hold the unit direction vector so direction has constant angular
+    resolution regardless of speed (matches the wave product). B holds the
+    speed magnitude. This avoids the quantization grid that appears when
+    R/G hold raw u/v in a wide [-50, 50] (wind) or [-3, 3] (current) range.
+    """
     config = vector.PRODUCTS[product]
-    speed = torch.sqrt(east * east + north * north)
-    rgba = torch.zeros((*east.shape, 4), device=east.device, dtype=torch.uint8)
-    rgba[..., 0] = encode_range_torch(east, config.component_min, config.component_max)
-    rgba[..., 1] = encode_range_torch(north, config.component_min, config.component_max)
+    speed = torch.sqrt(u * u + v * v)
+    inv_speed = torch.where(speed > 0, 1.0 / speed.clamp_min(1e-6), torch.zeros_like(speed))
+    east_unit = u * inv_speed
+    north_unit = v * inv_speed
+    rgba = torch.zeros((*u.shape, 4), device=u.device, dtype=torch.uint8)
+    rgba[..., 0] = encode_signed_unit_torch(east_unit)
+    rgba[..., 1] = encode_signed_unit_torch(north_unit)
     rgba[..., 2] = encode_range_torch(speed, config.speed_min, config.speed_max)
-    rgba[..., 3] = (valid & torch.isfinite(east) & torch.isfinite(north)).to(torch.uint8) * 255
+    rgba[..., 3] = (valid & torch.isfinite(u) & torch.isfinite(v)).to(torch.uint8) * 255
     return rgba
 
 
@@ -290,6 +300,66 @@ def submit_all_zoom_tiles(
     return batches
 
 
+def _channels_for_product(product: str) -> list[dict[str, object]]:
+    """Channel decode specs so consumers can map RGBA -> physical values."""
+    if product == "wave":
+        return [
+            {
+                "channel": "R",
+                "id": "wave_east",
+                "min": -1.0,
+                "max": 1.0,
+                "units": "unit vector",
+                "decode": "east = (R / 255) * 2 - 1",
+            },
+            {
+                "channel": "G",
+                "id": "wave_north",
+                "min": -1.0,
+                "max": 1.0,
+                "units": "unit vector",
+                "decode": "north = (G / 255) * 2 - 1",
+            },
+            {
+                "channel": "B",
+                "id": "wave_height",
+                "min": wave.WAVE_HEIGHT_MIN,
+                "max": wave.WAVE_HEIGHT_MAX,
+                "units": "m",
+                "decode": (
+                    f"height = (B / 255) * ({wave.WAVE_HEIGHT_MAX} - {wave.WAVE_HEIGHT_MIN}) + {wave.WAVE_HEIGHT_MIN}"
+                ),
+            },
+        ]
+    cfg = vector.PRODUCTS[product]
+    return [
+        {
+            "channel": "R",
+            "id": f"{product}_east",
+            "min": -1.0,
+            "max": 1.0,
+            "units": "unit vector",
+            "decode": "east = (R / 255) * 2 - 1",
+        },
+        {
+            "channel": "G",
+            "id": f"{product}_north",
+            "min": -1.0,
+            "max": 1.0,
+            "units": "unit vector",
+            "decode": "north = (G / 255) * 2 - 1",
+        },
+        {
+            "channel": "B",
+            "id": f"{product}_speed",
+            "min": cfg.speed_min,
+            "max": cfg.speed_max,
+            "units": cfg.units,
+            "decode": f"speed = (B / 255) * ({cfg.speed_max} - {cfg.speed_min}) + {cfg.speed_min}",
+        },
+    ]
+
+
 def write_product_metadata(
     output_dir: Path,
     product: str,
@@ -308,6 +378,8 @@ def write_product_metadata(
         "zoomLevels": list(zoom_levels),
         "elapsedSeconds": elapsed,
         "stageTimesSeconds": stages,
+        "channels": _channels_for_product(product),
+        "alpha": {"decode": "valid = alpha > 0"},
     }
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True))
